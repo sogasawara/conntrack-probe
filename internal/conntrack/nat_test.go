@@ -69,3 +69,45 @@ ipv6     10 udp     17 25 src=2001:db8:1::10 dst=2001:db8:2::20 sport=40000 dpor
 		t.Fatalf("WAN reply lookup failed: ok=%v mapping=%+v", ok, m3)
 	}
 }
+
+func TestNATIndexICMPUsesTypeCode(t *testing.T) {
+	dir := t.TempDir()
+	proc := filepath.Join(dir, "nf_conntrack")
+	content := "ipv4     2 icmp     1 29 src=192.168.0.14 dst=8.8.8.8 type=8 code=0 id=4660 packets=1 bytes=84 src=8.8.8.8 dst=203.0.113.10 type=0 code=0 id=4660 packets=1 bytes=84 mark=0 use=1\n"
+	if err := os.WriteFile(proc, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	idx, err := LoadNATIndex(proc)
+	if err != nil {
+		t.Fatalf("LoadNATIndex: %v", err)
+	}
+
+	lan, wan, dst := netip.MustParseAddr("192.168.0.14"), netip.MustParseAddr("203.0.113.10"), netip.MustParseAddr("8.8.8.8")
+	const echoRequest, echoReply = 8 << 8, 0
+
+	// Captured ICMP flows carry type*256+code as destination port and no source port.
+	cases := []struct {
+		name      string
+		key       Tuple
+		pre, post [2]netip.Addr
+		typeCode  uint16
+	}{
+		{"request on LAN", Tuple{Proto: 1, SrcIP: lan, DstIP: dst, DstPort: echoRequest}, [2]netip.Addr{lan, dst}, [2]netip.Addr{wan, dst}, echoRequest},
+		{"request on WAN", Tuple{Proto: 1, SrcIP: wan, DstIP: dst, DstPort: echoRequest}, [2]netip.Addr{lan, dst}, [2]netip.Addr{wan, dst}, echoRequest},
+		{"reply on WAN", Tuple{Proto: 1, SrcIP: dst, DstIP: wan, DstPort: echoReply}, [2]netip.Addr{dst, wan}, [2]netip.Addr{dst, lan}, echoReply},
+		{"reply on LAN", Tuple{Proto: 1, SrcIP: dst, DstIP: lan, DstPort: echoReply}, [2]netip.Addr{dst, wan}, [2]netip.Addr{dst, lan}, echoReply},
+	}
+	for _, c := range cases {
+		m, ok := idx.Lookup(c.key)
+		if !ok {
+			t.Errorf("%s: no NAT mapping found", c.name)
+			continue
+		}
+		if m.PreSrcIP != c.pre[0] || m.PreDstIP != c.pre[1] || m.PostSrcIP != c.post[0] || m.PostDstIP != c.post[1] {
+			t.Errorf("%s: unexpected addresses: %+v", c.name, m)
+		}
+		if m.PreSrcPort != 0 || m.PostSrcPort != 0 || m.PreDstPort != c.typeCode || m.PostDstPort != c.typeCode {
+			t.Errorf("%s: type/code not preserved: %+v", c.name, m)
+		}
+	}
+}

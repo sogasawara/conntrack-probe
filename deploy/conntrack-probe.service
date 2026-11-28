@@ -11,11 +11,13 @@ Restart=always
 RestartSec=3s
 LimitNOFILE=65536
 
-# Grant only raw packet capture and /proc/net/nf_conntrack read access.
+# CAP_NET_RAW: packet capture. CAP_NET_ADMIN: conntrack netlink events for NAT correlation.
+# With "-conntrack-source proc" replace CAP_NET_ADMIN with CAP_DAC_READ_SEARCH (the capability
+# that lets a non-root user read /proc/net/nf_conntrack).
 DynamicUser=yes
 NoNewPrivileges=yes
-CapabilityBoundingSet=CAP_NET_RAW CAP_DAC_READ_SEARCH
-AmbientCapabilities=CAP_NET_RAW CAP_DAC_READ_SEARCH
+CapabilityBoundingSet=CAP_NET_RAW CAP_NET_ADMIN
+AmbientCapabilities=CAP_NET_RAW CAP_NET_ADMIN
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes

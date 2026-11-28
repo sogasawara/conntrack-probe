@@ -48,8 +48,8 @@ func TestExporterEmitsTemplatesAndIPv4DataWithNATAndIfIndex(t *testing.T) {
 		},
 	}
 
-	if err := exp.Send(recs); err != nil {
-		t.Fatalf("Send error: %v", err)
+	if sent, err := exp.Send(recs); err != nil || sent != 1 {
+		t.Fatalf("Send: sent=%d err=%v", sent, err)
 	}
 
 	buf := make([]byte, 2048)
@@ -109,7 +109,7 @@ func TestExporterEmitsTemplatesAndIPv4DataWithNATAndIfIndex(t *testing.T) {
 		FlowStart:    now,
 		FlowEnd:      now,
 	}
-	if err := exp.Send([]flow.ExportRecord{nonNAT}); err != nil {
+	if _, err := exp.Send([]flow.ExportRecord{nonNAT}); err != nil {
 		t.Fatal(err)
 	}
 	n, _, err = pc.ReadFrom(buf)
@@ -119,5 +119,78 @@ func TestExporterEmitsTemplatesAndIPv4DataWithNATAndIfIndex(t *testing.T) {
 	rec2 := buf[20:n]
 	if !bytes.Equal(rec2[12:16], []byte{192, 168, 1, 50}) || binary.BigEndian.Uint16(rec2[20:22]) != 40000 {
 		t.Errorf("expected non-NAT flow to mirror src into postNAT fields, got %v:%d", rec2[12:16], binary.BigEndian.Uint16(rec2[20:22]))
+	}
+}
+
+func TestExporterSurvivesCollectorRestart(t *testing.T) {
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := pc.LocalAddr().String()
+	exp, err := NewExporter(addr, 1)
+	if err != nil {
+		pc.Close()
+		t.Fatal(err)
+	}
+	defer exp.Close()
+
+	now := time.Now().UTC()
+	var recs []flow.ExportRecord
+	for i := 0; i < 3*maxBatchIPv4; i++ {
+		recs = append(recs, flow.ExportRecord{
+			IPVersion:    4,
+			Proto:        17,
+			SrcIP:        netip.MustParseAddr("192.168.1.50"),
+			DstIP:        netip.MustParseAddr("8.8.8.8"),
+			SrcPort:      uint16(40000 + i),
+			DstPort:      53,
+			DeltaPackets: 1,
+			DeltaBytes:   60,
+			FlowStart:    now,
+			FlowEnd:      now,
+		})
+	}
+
+	// Collector goes away. Each datagram bounces with ICMP port-unreachable, which the socket
+	// reports on the following write; that must not abandon the rest of the export.
+	pc.Close()
+	if sent, err := exp.Send(recs); err != nil || sent != len(recs) {
+		t.Fatalf("Send with collector down: sent=%d of %d, err=%v", sent, len(recs), err)
+	}
+
+	// Collector comes back without its template cache. It must get templates again right
+	// away rather than at the next once-a-minute resend.
+	pc, err = net.ListenPacket("udp", addr)
+	if err != nil {
+		t.Skipf("could not re-listen on %s: %v", addr, err)
+	}
+	defer pc.Close()
+
+	buf := make([]byte, 2048)
+	sawTemplate, dataRecords := false, 0
+	for attempt := 0; attempt < 3 && !sawTemplate; attempt++ {
+		if sent, err := exp.Send(recs); err != nil || sent != len(recs) {
+			t.Fatalf("Send after restart: sent=%d of %d, err=%v", sent, len(recs), err)
+		}
+		for {
+			_ = pc.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+			n, _, err := pc.ReadFrom(buf)
+			if err != nil {
+				break
+			}
+			switch binary.BigEndian.Uint16(buf[16:18]) {
+			case 2:
+				sawTemplate = true
+			case templateIPv4ID:
+				dataRecords += (n - 20) / 67
+			}
+		}
+	}
+	if !sawTemplate {
+		t.Fatalf("templates were not re-sent after the collector came back")
+	}
+	if dataRecords == 0 {
+		t.Fatalf("no data records reached the restarted collector")
 	}
 }

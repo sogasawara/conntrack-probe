@@ -29,90 +29,74 @@ type ParsedPacket struct {
 	DstIP     netip.Addr
 	SrcPort   uint16
 	DstPort   uint16
-	Bytes     uint64
+	// Packets is how many wire packets this one stands for (the sampling rate; 0 is read as 1).
+	Packets uint64
+	// Bytes is the IP-layer length (IP header + payload), excluding any link-layer header.
+	Bytes uint64
 }
 
 // ParseFrame extracts IPv4/IPv6 + L4 flow keys from raw packet bytes captured via AF_PACKET.
 // macOff and netOff are offsets relative to frame[0] (from tpacket3_hdr.tp_mac / tp_net).
-// protoHint is sll_protocol in host byte order (e.g. 0x0800 or 0x86dd) when known.
+// protoHint is sll_protocol in host byte order (e.g. 0x0800 or 0x86dd).
+// wireLen is the frame's length on the wire counted from macOff (tpacket3_hdr.tp_len).
 func ParseFrame(frame []byte, macOff, netOff int, hatype uint16, protoHint uint16, wireLen uint64, ifIndex uint32, outgoing bool, ts time.Time) (ParsedPacket, bool) {
 	p := ParsedPacket{
 		Timestamp: ts,
 		IfIndex:   ifIndex,
 		Outgoing:  outgoing,
-		Bytes:     wireLen,
+		Packets:   1,
+	}
+	if macOff < 0 {
+		macOff = 0
 	}
 
-	var l3 []byte
 	var ethType uint16
+	l3Off := macOff
 
-	// Fast path: kernel already located L3 header (netOff > macOff on Ethernet, or L3 devices like PPP/TUN).
-	if netOff > macOff && netOff < len(frame) {
-		l3 = frame[netOff:]
-		ethType = protoHint
-	} else if hatype == unix.ARPHRD_PPP || hatype == unix.ARPHRD_NONE {
-		if macOff >= 0 && macOff < len(frame) {
-			l3 = frame[macOff:]
-			ethType = protoHint
-			// Handle optional 2/4-byte PPP encapsulation headers if present.
-			if len(l3) >= 2 && l3[0] == 0xff && l3[1] == 0x03 && len(l3) >= 4 {
-				pppProto := binary.BigEndian.Uint16(l3[2:4])
-				if pppProto == 0x0021 {
-					ethType = etherTypeIPv4
-					l3 = l3[4:]
-				} else if pppProto == 0x0057 {
-					ethType = etherTypeIPv6
-					l3 = l3[4:]
-				}
-			} else if len(l3) >= 2 && (l3[0]>>4 != 4 && l3[0]>>4 != 6) {
-				pppProto := binary.BigEndian.Uint16(l3[0:2])
-				if pppProto == 0x0021 {
-					ethType = etherTypeIPv4
-					l3 = l3[2:]
-				} else if pppProto == 0x0057 {
-					ethType = etherTypeIPv6
-					l3 = l3[2:]
-				}
-			}
-		}
-	} else {
-		// Ethernet + optional 802.1Q/802.1ad VLAN tags
-		off := macOff
-		if off < 0 {
-			off = 0
-		}
-		if off+14 > len(frame) {
+	switch hatype {
+	case unix.ARPHRD_ETHER, unix.ARPHRD_LOOPBACK:
+		// Ethernet + optional 802.1Q/802.1ad VLAN tags. The EtherType is read from the frame
+		// rather than taken from tp_net / sll_protocol: for a tag left in the payload the kernel
+		// reports the VLAN EtherType with tp_net at the tag on receive but past it on transmit.
+		if l3Off+14 > len(frame) {
 			return p, false
 		}
-		ethType = binary.BigEndian.Uint16(frame[off+12 : off+14])
-		off += 14
-		for depth := 0; depth < 4 && (ethType == etherTypeVLAN || ethType == etherTypeQinQ || ethType == etherTypeVLAN91); depth++ {
-			if off+4 > len(frame) {
+		ethType = binary.BigEndian.Uint16(frame[l3Off+12 : l3Off+14])
+		l3Off += 14
+		for depth := 0; depth < 4 && isVLAN(ethType); depth++ {
+			if l3Off+4 > len(frame) {
 				return p, false
 			}
-			ethType = binary.BigEndian.Uint16(frame[off+2 : off+4])
-			off += 4
+			ethType = binary.BigEndian.Uint16(frame[l3Off+2 : l3Off+4])
+			l3Off += 4
 		}
-		if off >= len(frame) {
-			return p, false
+	default:
+		// L3 devices (PPP, TUN/WireGuard, IP tunnels) and other link types: the kernel has
+		// already located the network header and sll_protocol says what it is.
+		if netOff > l3Off {
+			l3Off = netOff
 		}
-		l3 = frame[off:]
+		ethType = protoHint
+		if hatype == unix.ARPHRD_PPP || hatype == unix.ARPHRD_NONE {
+			l3Off, ethType = skipPPPHeader(frame, l3Off, ethType)
+		}
+		// Frames injected through another packet socket can arrive with no protocol set.
+		if l3Off < len(frame) && (ethType == 0 || ethType == unix.ETH_P_ALL) {
+			switch frame[l3Off] >> 4 {
+			case 4:
+				ethType = etherTypeIPv4
+			case 6:
+				ethType = etherTypeIPv6
+			}
+		}
 	}
 
-	if len(l3) == 0 {
+	if l3Off >= len(frame) {
 		return p, false
 	}
-
-	// Infer IP version from nibble when protoHint isn't specific (e.g. ETH_P_ALL)
-	if ethType != etherTypeIPv4 && ethType != etherTypeIPv6 {
-		switch l3[0] >> 4 {
-		case 4:
-			ethType = etherTypeIPv4
-		case 6:
-			ethType = etherTypeIPv6
-		default:
-			return p, false
-		}
+	l3 := frame[l3Off:]
+	if l2Len := uint64(l3Off - macOff); wireLen > l2Len {
+		p.Bytes = wireLen - l2Len
 	}
 
 	switch ethType {
@@ -125,6 +109,44 @@ func ParseFrame(frame []byte, macOff, netOff int, hatype uint16, protoHint uint1
 	}
 }
 
+func isVLAN(ethType uint16) bool {
+	return ethType == etherTypeVLAN || ethType == etherTypeQinQ || ethType == etherTypeVLAN91
+}
+
+// skipPPPHeader steps over an optional 2/4-byte PPP encapsulation header in front of the IP packet.
+func skipPPPHeader(frame []byte, off int, ethType uint16) (int, uint16) {
+	if off >= len(frame) {
+		return off, ethType
+	}
+	l3 := frame[off:]
+	hdrLen := 0
+	if len(l3) >= 4 && l3[0] == 0xff && l3[1] == 0x03 {
+		hdrLen = 4
+	} else if len(l3) >= 2 && l3[0]>>4 != 4 && l3[0]>>4 != 6 {
+		hdrLen = 2
+	}
+	if hdrLen == 0 {
+		return off, ethType
+	}
+	switch binary.BigEndian.Uint16(l3[hdrLen-2 : hdrLen]) {
+	case 0x0021:
+		return off + hdrLen, etherTypeIPv4
+	case 0x0057:
+		return off + hdrLen, etherTypeIPv6
+	}
+	return off, ethType
+}
+
+// ipOctets picks the IP-layer length of a packet from wire, the bytes the kernel saw after the
+// link-layer header, and hdr, the length the IP header claims. The header's figure drops Ethernet
+// minimum-frame padding; the wire figure covers GSO/GRO super-packets whose header length is 0.
+func ipOctets(wire, hdr uint64) uint64 {
+	if hdr > 0 && (wire == 0 || hdr < wire) {
+		return hdr
+	}
+	return wire
+}
+
 func parseIPv4(p ParsedPacket, l3 []byte) (ParsedPacket, bool) {
 	if len(l3) < 20 || l3[0]>>4 != 4 {
 		return p, false
@@ -135,9 +157,10 @@ func parseIPv4(p ParsedPacket, l3 []byte) (ParsedPacket, bool) {
 	}
 
 	totalLen := uint64(binary.BigEndian.Uint16(l3[2:4]))
-	if p.Bytes == 0 && totalLen > 0 {
-		p.Bytes = totalLen
+	if totalLen < uint64(ihl) {
+		totalLen = 0
 	}
+	p.Bytes = ipOctets(p.Bytes, totalLen)
 
 	p.IPVersion = 4
 	p.ToS = l3[1]
@@ -156,10 +179,11 @@ func parseIPv6(p ParsedPacket, l3 []byte) (ParsedPacket, bool) {
 	if len(l3) < 40 || l3[0]>>4 != 6 {
 		return p, false
 	}
-	payloadLen := uint64(binary.BigEndian.Uint16(l3[4:6]))
-	if p.Bytes == 0 && payloadLen > 0 {
-		p.Bytes = 40 + payloadLen
+	var hdrLen uint64
+	if payloadLen := uint64(binary.BigEndian.Uint16(l3[4:6])); payloadLen > 0 {
+		hdrLen = 40 + payloadLen
 	}
+	p.Bytes = ipOctets(p.Bytes, hdrLen)
 
 	p.IPVersion = 6
 	p.ToS = ((l3[0] & 0x0f) << 4) | (l3[1] >> 4)

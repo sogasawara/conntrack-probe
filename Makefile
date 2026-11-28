@@ -2,7 +2,7 @@
 
 BIN_DIR=bin
 DIST_DIR=dist
-VERSION ?= $(shell git describe --tags --exact-match 2>/dev/null | sed 's/^v//' || echo 0.1.0)
+VERSION ?= $(shell v=$$(git describe --tags --exact-match 2>/dev/null | sed 's/^v//'); echo $${v:-0.1.0})
 NFPM ?= $(shell command -v nfpm 2>/dev/null || echo "go run github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.49.0")
 PKG_ARCHES ?= amd64 arm64
 

@@ -62,6 +62,9 @@ type Table struct {
 	flows    map[FlowKey]*activeFlow
 	maxFlows int
 	evicted  uint64
+	dropped  uint64
+	// pending holds the final records of evicted flows until the next Flush.
+	pending []ExportRecord
 }
 
 // NewTable constructs a bounded active flow table.
@@ -88,11 +91,16 @@ func (t *Table) Observe(p capture.ParsedPacket) {
 		DstPort:   p.DstPort,
 	}
 
+	pkts := p.Packets
+	if pkts == 0 {
+		pkts = 1
+	}
+
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
 	if f, ok := t.flows[k]; ok {
-		f.packets++
+		f.packets += pkts
 		f.bytes += p.Bytes
 		f.tcpFlags |= p.TCPFlags
 		if p.ToS != 0 {
@@ -105,8 +113,18 @@ func (t *Table) Observe(p capture.ParsedPacket) {
 	}
 
 	if len(t.flows) >= t.maxFlows {
-		// Evict an arbitrary entry when full to keep memory strictly bounded.
-		for victim := range t.flows {
+		// Evict an arbitrary entry when full to keep memory strictly bounded. Its unexported
+		// counters go out with the next Flush; pending is capped at maxFlows records as well.
+		for victim, f := range t.flows {
+			dPkts := f.packets - f.exportedPackets
+			dBytes := f.bytes - f.exportedBytes
+			if dPkts > 0 || dBytes > 0 {
+				if len(t.pending) < t.maxFlows {
+					t.pending = append(t.pending, buildExportRecord(f, dPkts, dBytes))
+				} else {
+					t.dropped++
+				}
+			}
 			delete(t.flows, victim)
 			t.evicted++
 			break
@@ -117,7 +135,7 @@ func (t *Table) Observe(p capture.ParsedPacket) {
 		key:          k,
 		tos:          p.ToS,
 		tcpFlags:     p.TCPFlags,
-		packets:      1,
+		packets:      pkts,
 		bytes:        p.Bytes,
 		firstSeen:    p.Timestamp,
 		lastSeen:     p.Timestamp,
@@ -125,22 +143,25 @@ func (t *Table) Observe(p capture.ParsedPacket) {
 	}
 }
 
-// Stats returns active flow count and total evicted entries.
-func (t *Table) Stats() (active int, evicted uint64) {
+// Stats returns the active flow count, the total evicted entries, and how many of those
+// evictions lost their unexported counters because the pending queue was full too.
+func (t *Table) Stats() (active int, evicted, dropped uint64) {
 	t.mu.Lock()
 	active = len(t.flows)
 	evicted = t.evicted
+	dropped = t.dropped
 	t.mu.Unlock()
-	return active, evicted
+	return active, evicted, dropped
 }
 
-// Flush collects delta records for expired flows and active flows past activeTimeout,
-// enriching each record with NAT tuples from natIndex when matched.
-func (t *Table) Flush(now time.Time, activeTimeout, inactiveTimeout time.Duration, natIndex *conntrack.NATIndex, flushAll bool) []ExportRecord {
+// Flush collects delta records for expired flows, active flows past activeTimeout, and flows
+// evicted since the previous Flush. Records carry the tuple as captured; see ApplyNAT.
+func (t *Table) Flush(now time.Time, activeTimeout, inactiveTimeout time.Duration, flushAll bool) []ExportRecord {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
-	var out []ExportRecord
+	out := t.pending
+	t.pending = nil
 	for k, f := range t.flows {
 		idle := now.Sub(f.lastSeen) >= inactiveTimeout
 		activeDue := now.Sub(f.lastExported) >= activeTimeout
@@ -154,8 +175,7 @@ func (t *Table) Flush(now time.Time, activeTimeout, inactiveTimeout time.Duratio
 		dPkts := f.packets - f.exportedPackets
 		dBytes := f.bytes - f.exportedBytes
 		if dPkts > 0 || dBytes > 0 {
-			rec := buildExportRecord(f, dPkts, dBytes, natIndex)
-			out = append(out, rec)
+			out = append(out, buildExportRecord(f, dPkts, dBytes))
 			f.exportedPackets = f.packets
 			f.exportedBytes = f.bytes
 			f.lastExported = now
@@ -171,7 +191,7 @@ func (t *Table) Flush(now time.Time, activeTimeout, inactiveTimeout time.Duratio
 	return out
 }
 
-func buildExportRecord(f *activeFlow, dPkts, dBytes uint64, natIndex *conntrack.NATIndex) ExportRecord {
+func buildExportRecord(f *activeFlow, dPkts, dBytes uint64) ExportRecord {
 	rec := ExportRecord{
 		IPVersion:    f.key.IPVersion,
 		Proto:        f.key.Proto,
@@ -193,24 +213,40 @@ func buildExportRecord(f *activeFlow, dPkts, dBytes uint64, natIndex *conntrack.
 		rec.IngressIfIndex = f.key.IfIndex
 	}
 
-	if natIndex != nil {
-		if m, ok := natIndex.Lookup(conntrack.Tuple{
-			Proto:   f.key.Proto,
-			SrcIP:   f.key.SrcIP,
-			DstIP:   f.key.DstIP,
-			SrcPort: f.key.SrcPort,
-			DstPort: f.key.DstPort,
-		}); ok {
-			rec.SrcIP = m.PreSrcIP
-			rec.DstIP = m.PreDstIP
-			rec.SrcPort = m.PreSrcPort
-			rec.DstPort = m.PreDstPort
-			rec.PostNATSrcIP = m.PostSrcIP
-			rec.PostNATDstIP = m.PostDstIP
-			rec.PostNATSrcPort = m.PostSrcPort
-			rec.PostNATDstPort = m.PostDstPort
-		}
-	}
-
 	return rec
+}
+
+// NATLookup resolves a captured wire tuple to its NAT translation. Both the /proc snapshot
+// (*conntrack.NATIndex) and the live netlink index (*conntrack.Tracker) provide it.
+type NATLookup interface {
+	Lookup(conntrack.Tuple) (conntrack.NATMapping, bool)
+}
+
+// ApplyNAT rewrites each record matched by nat to its pre-NAT tuple and fills in the
+// post-NAT one. It runs outside the table lock so a slow conntrack read never stalls capture.
+func ApplyNAT(recs []ExportRecord, nat NATLookup) {
+	if nat == nil {
+		return
+	}
+	for i := range recs {
+		rec := &recs[i]
+		m, ok := nat.Lookup(conntrack.Tuple{
+			Proto:   rec.Proto,
+			SrcIP:   rec.SrcIP,
+			DstIP:   rec.DstIP,
+			SrcPort: rec.SrcPort,
+			DstPort: rec.DstPort,
+		})
+		if !ok {
+			continue
+		}
+		rec.SrcIP = m.PreSrcIP
+		rec.DstIP = m.PreDstIP
+		rec.SrcPort = m.PreSrcPort
+		rec.DstPort = m.PreDstPort
+		rec.PostNATSrcIP = m.PostSrcIP
+		rec.PostNATDstIP = m.PostDstIP
+		rec.PostNATSrcPort = m.PostSrcPort
+		rec.PostNATDstPort = m.PostDstPort
+	}
 }

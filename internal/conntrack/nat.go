@@ -76,6 +76,76 @@ func LoadNATIndex(procPath string) (*NATIndex, error) {
 	return &NATIndex{entries: entries}, nil
 }
 
+// conn is one conntrack entry: the original-direction tuple and the reply-direction tuple the
+// kernel expects back. The two differ by more than a swap of endpoints only when NAT is applied.
+type conn struct {
+	proto                                        uint8
+	origSrc, origDst, replySrc, replyDst         netip.Addr
+	origSport, origDport, replySport, replyDport uint16
+	// ICMP entries carry type/code instead of ports.
+	origType, origCode, replyType, replyCode uint8
+}
+
+// mappings returns the four wire tuples a capture can see for a NAT-translated connection
+// (either direction, either side of the translation) and the NAT mapping each stands for.
+// ok is false for incomplete entries and for connections that are not translated.
+func (c *conn) mappings() (keys [4]Tuple, vals [4]NATMapping, ok bool) {
+	if !c.origSrc.IsValid() || !c.origDst.IsValid() || !c.replySrc.IsValid() || !c.replyDst.IsValid() {
+		return keys, vals, false
+	}
+	if c.origSrc == c.replyDst && c.origSport == c.replyDport && c.origDst == c.replySrc && c.origDport == c.replySport {
+		return keys, vals, false
+	}
+
+	// "Ports" of each direction as the capture sees them on either side of the translation.
+	fwdPreSport, fwdPreDport, fwdPostSport, fwdPostDport := c.origSport, c.origDport, c.replyDport, c.replySport
+	revPreSport, revPreDport, revPostSport, revPostDport := c.replySport, c.replyDport, c.origDport, c.origSport
+	if c.proto == 1 || c.proto == 58 {
+		// Captured ICMP flows have no source port and type*256+code as destination port,
+		// which NAT leaves untouched.
+		origTC := uint16(c.origType)<<8 | uint16(c.origCode)
+		replyTC := uint16(c.replyType)<<8 | uint16(c.replyCode)
+		fwdPreSport, fwdPreDport, fwdPostSport, fwdPostDport = 0, origTC, 0, origTC
+		revPreSport, revPreDport, revPostSport, revPostDport = 0, replyTC, 0, replyTC
+	}
+
+	// Forward direction (client -> server):
+	//   Pre-NAT:  origSrc:origSport -> origDst:origDport
+	//   Post-NAT: replyDst:replyDport -> replySrc:replySport
+	fwd := NATMapping{
+		PreSrcIP:    c.origSrc,
+		PreDstIP:    c.origDst,
+		PreSrcPort:  fwdPreSport,
+		PreDstPort:  fwdPreDport,
+		PostSrcIP:   c.replyDst,
+		PostDstIP:   c.replySrc,
+		PostSrcPort: fwdPostSport,
+		PostDstPort: fwdPostDport,
+	}
+	// Reply direction (server -> client):
+	//   Pre-NAT (server's view): replySrc:replySport -> replyDst:replyDport
+	//   Post-NAT (client's view): origDst:origDport -> origSrc:origSport
+	rev := NATMapping{
+		PreSrcIP:    c.replySrc,
+		PreDstIP:    c.replyDst,
+		PreSrcPort:  revPreSport,
+		PreDstPort:  revPreDport,
+		PostSrcIP:   c.origDst,
+		PostDstIP:   c.origSrc,
+		PostSrcPort: revPostSport,
+		PostDstPort: revPostDport,
+	}
+
+	keys = [4]Tuple{
+		{Proto: c.proto, SrcIP: fwd.PreSrcIP, DstIP: fwd.PreDstIP, SrcPort: fwd.PreSrcPort, DstPort: fwd.PreDstPort},
+		{Proto: c.proto, SrcIP: fwd.PostSrcIP, DstIP: fwd.PostDstIP, SrcPort: fwd.PostSrcPort, DstPort: fwd.PostDstPort},
+		{Proto: c.proto, SrcIP: rev.PreSrcIP, DstIP: rev.PreDstIP, SrcPort: rev.PreSrcPort, DstPort: rev.PreDstPort},
+		{Proto: c.proto, SrcIP: rev.PostSrcIP, DstIP: rev.PostDstIP, SrcPort: rev.PostSrcPort, DstPort: rev.PostDstPort},
+	}
+	vals = [4]NATMapping{fwd, fwd, rev, rev}
+	return keys, vals, true
+}
+
 func parseNATLine(line string, out map[Tuple]NATMapping) {
 	fields := strings.Fields(line)
 	if len(fields) < 4 {
@@ -85,10 +155,7 @@ func parseNATLine(line string, out map[Tuple]NATMapping) {
 	if err != nil || protoNum < 0 || protoNum > 255 {
 		return
 	}
-	proto := uint8(protoNum)
-
-	var origSrc, origDst, replySrc, replyDst netip.Addr
-	var origSport, origDport, replySport, replyDport uint16
+	c := conn{proto: uint8(protoNum)}
 
 	dir := 0
 	seenOrigSrc := false
@@ -110,10 +177,10 @@ func parseNATLine(line string, out map[Tuple]NATMapping) {
 			ip = ip.Unmap()
 			if !seenOrigSrc {
 				seenOrigSrc = true
-				origSrc = ip
+				c.origSrc = ip
 			} else {
 				dir = 1
-				replySrc = ip
+				c.replySrc = ip
 			}
 		case "dst":
 			ip, err := netip.ParseAddr(v)
@@ -122,65 +189,46 @@ func parseNATLine(line string, out map[Tuple]NATMapping) {
 			}
 			ip = ip.Unmap()
 			if dir == 0 {
-				origDst = ip
+				c.origDst = ip
 			} else {
-				replyDst = ip
+				c.replyDst = ip
 			}
 		case "sport":
 			p, _ := strconv.Atoi(v)
 			if dir == 0 {
-				origSport = uint16(p)
+				c.origSport = uint16(p)
 			} else {
-				replySport = uint16(p)
+				c.replySport = uint16(p)
 			}
 		case "dport":
 			p, _ := strconv.Atoi(v)
 			if dir == 0 {
-				origDport = uint16(p)
+				c.origDport = uint16(p)
 			} else {
-				replyDport = uint16(p)
+				c.replyDport = uint16(p)
+			}
+		case "type":
+			n, _ := strconv.Atoi(v)
+			if dir == 0 {
+				c.origType = uint8(n)
+			} else {
+				c.replyType = uint8(n)
+			}
+		case "code":
+			n, _ := strconv.Atoi(v)
+			if dir == 0 {
+				c.origCode = uint8(n)
+			} else {
+				c.replyCode = uint8(n)
 			}
 		}
 	}
 
-	if !origSrc.IsValid() || !origDst.IsValid() || !replySrc.IsValid() || !replyDst.IsValid() {
+	keys, vals, ok := c.mappings()
+	if !ok {
 		return
 	}
-
-	isNAT := origSrc != replyDst || origSport != replyDport || origDst != replySrc || origDport != replySport
-	if !isNAT {
-		return
+	for i, k := range keys {
+		out[k] = vals[i]
 	}
-
-	// Forward direction (client -> server):
-	//   Pre-NAT:  origSrc:origSport -> origDst:origDport
-	//   Post-NAT: replyDst:replyDport -> replySrc:replySport
-	fwd := NATMapping{
-		PreSrcIP:    origSrc,
-		PreDstIP:    origDst,
-		PreSrcPort:  origSport,
-		PreDstPort:  origDport,
-		PostSrcIP:   replyDst,
-		PostDstIP:   replySrc,
-		PostSrcPort: replyDport,
-		PostDstPort: replySport,
-	}
-	out[Tuple{Proto: proto, SrcIP: origSrc, DstIP: origDst, SrcPort: origSport, DstPort: origDport}] = fwd
-	out[Tuple{Proto: proto, SrcIP: replyDst, DstIP: replySrc, SrcPort: replyDport, DstPort: replySport}] = fwd
-
-	// Reply direction (server -> client):
-	//   Pre-NAT (server's view): replySrc:replySport -> replyDst:replyDport
-	//   Post-NAT (client's view): origDst:origDport -> origSrc:origSport
-	rev := NATMapping{
-		PreSrcIP:    replySrc,
-		PreDstIP:    replyDst,
-		PreSrcPort:  replySport,
-		PreDstPort:  replyDport,
-		PostSrcIP:   origDst,
-		PostDstIP:   origSrc,
-		PostSrcPort: origDport,
-		PostDstPort: origSport,
-	}
-	out[Tuple{Proto: proto, SrcIP: replySrc, DstIP: replyDst, SrcPort: replySport, DstPort: replyDport}] = rev
-	out[Tuple{Proto: proto, SrcIP: origDst, DstIP: origSrc, SrcPort: origDport, DstPort: origSport}] = rev
 }

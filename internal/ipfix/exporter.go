@@ -3,22 +3,24 @@ package ipfix
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"conntrack-probe/internal/flow"
 )
 
 const (
-	templateIPv4ID  uint16 = 256
-	templateIPv6ID  uint16 = 257
-	templateResend         = 1 * time.Minute
-	maxBatchIPv4           = 18 // 16 + 4 + 18*67 = 1226 bytes
-	maxBatchIPv6           = 10 // 16 + 4 + 10*115 = 1170 bytes
+	templateIPv4ID uint16 = 256
+	templateIPv6ID uint16 = 257
+	templateResend        = 1 * time.Minute
+	maxBatchIPv4          = 18 // 16 + 4 + 18*67 = 1226 bytes
+	maxBatchIPv6          = 10 // 16 + 4 + 10*115 = 1170 bytes
 )
 
 // Exporter encodes flow delta records into IPFIX (v10) UDP packets.
@@ -30,6 +32,7 @@ type Exporter struct {
 	mu             sync.Mutex
 	sequenceNumber uint32
 	lastTemplate   time.Time
+	refused        bool
 }
 
 // NewExporter dials a UDP socket to targetAddr for streaming IPFIX packets.
@@ -63,22 +66,22 @@ func (e *Exporter) Close() error {
 }
 
 // Send emits templates (every minute) and batches of IPv4 / IPv6 IPFIX Data Sets.
-func (e *Exporter) Send(records []flow.ExportRecord) error {
+// A failed datagram does not stop the rest from going out: Send returns how many records
+// were handed to the socket along with the first error it met.
+func (e *Exporter) Send(records []flow.ExportRecord) (int, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
 	now := time.Now().UTC()
 	unixSecs := uint32(now.Unix())
+	var firstErr error
 
 	if now.Sub(e.lastTemplate) >= templateResend {
 		if err := e.sendTemplateSet(unixSecs); err != nil {
-			return err
+			firstErr = err
+		} else {
+			e.lastTemplate = now
 		}
-		e.lastTemplate = now
-	}
-
-	if len(records) == 0 {
-		return nil
 	}
 
 	var v4, v6 []flow.ExportRecord
@@ -90,17 +93,40 @@ func (e *Exporter) Send(records []flow.ExportRecord) error {
 		}
 	}
 
+	sent := 0
 	if len(v4) > 0 {
-		if err := e.sendBatches(v4, templateIPv4ID, unixSecs, true, maxBatchIPv4); err != nil {
-			return err
+		n, err := e.sendBatches(v4, templateIPv4ID, unixSecs, true, maxBatchIPv4)
+		sent += n
+		if firstErr == nil {
+			firstErr = err
 		}
 	}
 	if len(v6) > 0 {
-		if err := e.sendBatches(v6, templateIPv6ID, unixSecs, false, maxBatchIPv6); err != nil {
-			return err
+		n, err := e.sendBatches(v6, templateIPv6ID, unixSecs, false, maxBatchIPv6)
+		sent += n
+		if firstErr == nil {
+			firstErr = err
 		}
 	}
-	return nil
+
+	if e.refused {
+		// The collector was not listening a moment ago, so it has probably restarted and
+		// lost its templates. Send them again with the next export instead of in a minute.
+		e.refused = false
+		e.lastTemplate = time.Time{}
+	}
+	return sent, firstErr
+}
+
+// write sends one datagram. On a connected UDP socket ECONNREFUSED reports the fate of an
+// earlier datagram and means this one was not sent, so it is retried once.
+func (e *Exporter) write(pkt []byte) error {
+	_, err := e.conn.Write(pkt)
+	if errors.Is(err, syscall.ECONNREFUSED) {
+		e.refused = true
+		_, err = e.conn.Write(pkt)
+	}
+	return err
 }
 
 func (e *Exporter) sendTemplateSet(unixSecs uint32) error {
@@ -163,8 +189,7 @@ func (e *Exporter) sendTemplateSet(unixSecs uint32) error {
 	binary.BigEndian.PutUint16(pkt[2:4], uint16(totalLen))
 	binary.BigEndian.PutUint16(pkt[setStart+2:setStart+4], uint16(setLen))
 
-	_, err := e.conn.Write(pkt)
-	return err
+	return e.write(pkt)
 }
 
 func writeTemplateSpec(buf *bytes.Buffer, id uint16, fields [][2]uint16) {
@@ -176,7 +201,9 @@ func writeTemplateSpec(buf *bytes.Buffer, id uint16, fields [][2]uint16) {
 	}
 }
 
-func (e *Exporter) sendBatches(records []flow.ExportRecord, templateID uint16, unixSecs uint32, isIPv4 bool, maxBatch int) error {
+func (e *Exporter) sendBatches(records []flow.ExportRecord, templateID uint16, unixSecs uint32, isIPv4 bool, maxBatch int) (int, error) {
+	sent := 0
+	var firstErr error
 	for i := 0; i < len(records); i += maxBatch {
 		end := min(i+maxBatch, len(records))
 		batch := records[i:end]
@@ -259,11 +286,15 @@ func (e *Exporter) sendBatches(records []flow.ExportRecord, templateID uint16, u
 		binary.BigEndian.PutUint16(pkt[2:4], uint16(len(pkt)))
 		binary.BigEndian.PutUint16(pkt[setStart+2:setStart+4], uint16(setLen))
 
-		if _, err := e.conn.Write(pkt); err != nil {
-			return err
+		if err := e.write(pkt); err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
 		}
+		sent += len(batch)
 	}
-	return nil
+	return sent, firstErr
 }
 
 func addr4OrZero(a netip.Addr) [4]byte {
