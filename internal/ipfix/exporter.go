@@ -1,0 +1,267 @@
+package ipfix
+
+import (
+	"bytes"
+	"encoding/binary"
+	"fmt"
+	"net"
+	"net/netip"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"conntrack-probe/internal/flow"
+)
+
+const (
+	templateIPv4ID  uint16 = 256
+	templateIPv6ID  uint16 = 257
+	templateResend         = 1 * time.Minute
+	maxBatchIPv4           = 18 // 16 + 4 + 18*67 = 1226 bytes
+	maxBatchIPv6           = 10 // 16 + 4 + 10*115 = 1170 bytes
+)
+
+// Exporter encodes flow delta records into IPFIX (v10) UDP packets.
+type Exporter struct {
+	targetAddr string
+	domainID   uint32
+	conn       net.Conn
+
+	mu             sync.Mutex
+	sequenceNumber uint32
+	lastTemplate   time.Time
+}
+
+// NewExporter dials a UDP socket to targetAddr for streaming IPFIX packets.
+func NewExporter(targetAddr string, domainID uint32) (*Exporter, error) {
+	if targetAddr == "" {
+		return nil, fmt.Errorf("target address is empty")
+	}
+	if domainID == 0 {
+		domainID = 1
+	}
+	conn, err := net.Dial("udp", targetAddr)
+	if err != nil {
+		return nil, fmt.Errorf("dial UDP %s: %w", targetAddr, err)
+	}
+	if udpConn, ok := conn.(*net.UDPConn); ok {
+		_ = udpConn.SetWriteBuffer(4 * 1024 * 1024)
+	}
+	return &Exporter{
+		targetAddr: targetAddr,
+		domainID:   domainID,
+		conn:       conn,
+	}, nil
+}
+
+// Close closes the underlying UDP socket.
+func (e *Exporter) Close() error {
+	if e.conn != nil {
+		return e.conn.Close()
+	}
+	return nil
+}
+
+// Send emits templates (every minute) and batches of IPv4 / IPv6 IPFIX Data Sets.
+func (e *Exporter) Send(records []flow.ExportRecord) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	now := time.Now().UTC()
+	unixSecs := uint32(now.Unix())
+
+	if now.Sub(e.lastTemplate) >= templateResend {
+		if err := e.sendTemplateSet(unixSecs); err != nil {
+			return err
+		}
+		e.lastTemplate = now
+	}
+
+	if len(records) == 0 {
+		return nil
+	}
+
+	var v4, v6 []flow.ExportRecord
+	for _, r := range records {
+		if r.IPVersion == 6 {
+			v6 = append(v6, r)
+		} else {
+			v4 = append(v4, r)
+		}
+	}
+
+	if len(v4) > 0 {
+		if err := e.sendBatches(v4, templateIPv4ID, unixSecs, true, maxBatchIPv4); err != nil {
+			return err
+		}
+	}
+	if len(v6) > 0 {
+		if err := e.sendBatches(v6, templateIPv6ID, unixSecs, false, maxBatchIPv6); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (e *Exporter) sendTemplateSet(unixSecs uint32) error {
+	buf := new(bytes.Buffer)
+	binary.Write(buf, binary.BigEndian, uint16(10))
+	binary.Write(buf, binary.BigEndian, uint16(0)) // length placeholder
+	binary.Write(buf, binary.BigEndian, unixSecs)
+	binary.Write(buf, binary.BigEndian, atomic.LoadUint32(&e.sequenceNumber))
+	binary.Write(buf, binary.BigEndian, e.domainID)
+
+	setStart := buf.Len()
+	binary.Write(buf, binary.BigEndian, uint16(2)) // Template Set
+	binary.Write(buf, binary.BigEndian, uint16(0)) // set length placeholder
+
+	// Template 256 (IPv4, 17 fields, 67 bytes/record)
+	writeTemplateSpec(buf, templateIPv4ID, [][2]uint16{
+		{8, 4},   // sourceIPv4Address
+		{12, 4},  // destinationIPv4Address
+		{7, 2},   // sourceTransportPort
+		{11, 2},  // destinationTransportPort
+		{225, 4}, // postNATSourceIPv4Address
+		{226, 4}, // postNATDestinationIPv4Address
+		{227, 2}, // postNAPTSourceTransportPort
+		{228, 2}, // postNAPTDestinationTransportPort
+		{4, 1},   // protocolIdentifier
+		{6, 1},   // tcpControlBits
+		{5, 1},   // ipClassOfService
+		{10, 4},  // ingressInterface
+		{14, 4},  // egressInterface
+		{2, 8},   // packetDeltaCount
+		{1, 8},   // octetDeltaCount
+		{152, 8}, // flowStartMilliseconds
+		{153, 8}, // flowEndMilliseconds
+	})
+
+	// Template 257 (IPv6, 17 fields, 115 bytes/record)
+	writeTemplateSpec(buf, templateIPv6ID, [][2]uint16{
+		{27, 16},  // sourceIPv6Address
+		{28, 16},  // destinationIPv6Address
+		{7, 2},    // sourceTransportPort
+		{11, 2},   // destinationTransportPort
+		{281, 16}, // postNATSourceIPv6Address
+		{282, 16}, // postNATDestinationIPv6Address
+		{227, 2},  // postNAPTSourceTransportPort
+		{228, 2},  // postNAPTDestinationTransportPort
+		{4, 1},    // protocolIdentifier
+		{6, 1},    // tcpControlBits
+		{5, 1},    // ipClassOfService
+		{10, 4},   // ingressInterface
+		{14, 4},   // egressInterface
+		{2, 8},    // packetDeltaCount
+		{1, 8},    // octetDeltaCount
+		{152, 8},  // flowStartMilliseconds
+		{153, 8},  // flowEndMilliseconds
+	})
+
+	pkt := buf.Bytes()
+	totalLen := len(pkt)
+	setLen := totalLen - setStart
+	binary.BigEndian.PutUint16(pkt[2:4], uint16(totalLen))
+	binary.BigEndian.PutUint16(pkt[setStart+2:setStart+4], uint16(setLen))
+
+	_, err := e.conn.Write(pkt)
+	return err
+}
+
+func writeTemplateSpec(buf *bytes.Buffer, id uint16, fields [][2]uint16) {
+	binary.Write(buf, binary.BigEndian, id)
+	binary.Write(buf, binary.BigEndian, uint16(len(fields)))
+	for _, f := range fields {
+		binary.Write(buf, binary.BigEndian, f[0])
+		binary.Write(buf, binary.BigEndian, f[1])
+	}
+}
+
+func (e *Exporter) sendBatches(records []flow.ExportRecord, templateID uint16, unixSecs uint32, isIPv4 bool, maxBatch int) error {
+	for i := 0; i < len(records); i += maxBatch {
+		end := min(i+maxBatch, len(records))
+		batch := records[i:end]
+
+		buf := new(bytes.Buffer)
+		seq := atomic.AddUint32(&e.sequenceNumber, uint32(len(batch))) - uint32(len(batch))
+		binary.Write(buf, binary.BigEndian, uint16(10))
+		binary.Write(buf, binary.BigEndian, uint16(0)) // total len
+		binary.Write(buf, binary.BigEndian, unixSecs)
+		binary.Write(buf, binary.BigEndian, seq)
+		binary.Write(buf, binary.BigEndian, e.domainID)
+
+		setStart := buf.Len()
+		binary.Write(buf, binary.BigEndian, templateID)
+		binary.Write(buf, binary.BigEndian, uint16(0)) // set len
+
+		for _, r := range batch {
+			if isIPv4 {
+				s4 := addr4OrZero(r.SrcIP)
+				d4 := addr4OrZero(r.DstIP)
+				ps4 := addr4OrZero(r.PostNATSrcIP)
+				pd4 := addr4OrZero(r.PostNATDstIP)
+				buf.Write(s4[:])
+				buf.Write(d4[:])
+				binary.Write(buf, binary.BigEndian, r.SrcPort)
+				binary.Write(buf, binary.BigEndian, r.DstPort)
+				buf.Write(ps4[:])
+				buf.Write(pd4[:])
+				binary.Write(buf, binary.BigEndian, r.PostNATSrcPort)
+				binary.Write(buf, binary.BigEndian, r.PostNATDstPort)
+			} else {
+				s6 := addr16OrZero(r.SrcIP)
+				d6 := addr16OrZero(r.DstIP)
+				ps6 := addr16OrZero(r.PostNATSrcIP)
+				pd6 := addr16OrZero(r.PostNATDstIP)
+				buf.Write(s6[:])
+				buf.Write(d6[:])
+				binary.Write(buf, binary.BigEndian, r.SrcPort)
+				binary.Write(buf, binary.BigEndian, r.DstPort)
+				buf.Write(ps6[:])
+				buf.Write(pd6[:])
+				binary.Write(buf, binary.BigEndian, r.PostNATSrcPort)
+				binary.Write(buf, binary.BigEndian, r.PostNATDstPort)
+			}
+
+			buf.WriteByte(r.Proto)
+			buf.WriteByte(r.TCPFlags)
+			buf.WriteByte(r.ToS)
+			binary.Write(buf, binary.BigEndian, r.IngressIfIndex)
+			binary.Write(buf, binary.BigEndian, r.EgressIfIndex)
+			binary.Write(buf, binary.BigEndian, r.DeltaPackets)
+			binary.Write(buf, binary.BigEndian, r.DeltaBytes)
+			binary.Write(buf, binary.BigEndian, uint64(r.FlowStart.UnixMilli()))
+			binary.Write(buf, binary.BigEndian, uint64(r.FlowEnd.UnixMilli()))
+		}
+
+		pkt := buf.Bytes()
+		setLen := len(pkt) - setStart
+		if pad := (4 - (setLen % 4)) % 4; pad > 0 {
+			pkt = append(pkt, make([]byte, pad)...)
+			setLen += pad
+		}
+		binary.BigEndian.PutUint16(pkt[2:4], uint16(len(pkt)))
+		binary.BigEndian.PutUint16(pkt[setStart+2:setStart+4], uint16(setLen))
+
+		if _, err := e.conn.Write(pkt); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func addr4OrZero(a netip.Addr) [4]byte {
+	if a.Is4() {
+		return a.As4()
+	}
+	if a.Is4In6() {
+		return a.Unmap().As4()
+	}
+	return [4]byte{}
+}
+
+func addr16OrZero(a netip.Addr) [16]byte {
+	if a.IsValid() {
+		return a.As16()
+	}
+	return [16]byte{}
+}

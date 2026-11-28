@@ -1,0 +1,12 @@
+# Binaries & build artifacts
+bin/
+dist/
+/conntrack-probe
+*.exe
+*.test
+
+# OS / Editor
+.DS_Store
+*.swp
+.idea/
+.vscode/

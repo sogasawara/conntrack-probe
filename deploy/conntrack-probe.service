@@ -1,0 +1,42 @@
+[Unit]
+Description=Conntrack Probe (AF_PACKET TPACKET_V3 + nf_conntrack -> IPFIX)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/conntrack-probe/probe.env
+ExecStart=/usr/local/bin/conntrack-probe $PROBE_ARGS
+Restart=always
+RestartSec=3s
+LimitNOFILE=65536
+
+# Grant only raw packet capture and /proc/net/nf_conntrack read access.
+DynamicUser=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_NET_RAW CAP_DAC_READ_SEARCH
+AmbientCapabilities=CAP_NET_RAW CAP_DAC_READ_SEARCH
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_PACKET AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged
+SystemCallErrorNumber=EPERM
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

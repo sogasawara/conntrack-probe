@@ -1,0 +1,71 @@
+package conntrack
+
+import (
+	"net/netip"
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func TestNATIndexCorrelatesBothSides(t *testing.T) {
+	dir := t.TempDir()
+	proc := filepath.Join(dir, "nf_conntrack")
+	content := `ipv4     2 tcp      6 431999 ESTABLISHED src=192.168.0.14 dst=8.8.8.8 sport=50000 dport=443 packets=10 bytes=1200 src=8.8.8.8 dst=203.0.113.10 sport=443 dport=61000 packets=12 bytes=8400 [ASSURED] mark=0 use=2
+ipv6     10 udp     17 25 src=2001:db8:1::10 dst=2001:db8:2::20 sport=40000 dport=53 packets=1 bytes=64 src=2001:db8:2::20 dst=2001:db8:1::10 sport=53 dport=40000 packets=1 bytes=128 mark=0 use=1
+`
+	if err := os.WriteFile(proc, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	idx, err := LoadNATIndex(proc)
+	if err != nil {
+		t.Fatalf("LoadNATIndex: %v", err)
+	}
+
+	// Non-NAT IPv6 UDP flow must NOT be indexed
+	if _, ok := idx.Lookup(Tuple{
+		Proto:   17,
+		SrcIP:   netip.MustParseAddr("2001:db8:1::10"),
+		DstIP:   netip.MustParseAddr("2001:db8:2::20"),
+		SrcPort: 40000,
+		DstPort: 53,
+	}); ok {
+		t.Fatalf("expected non-NAT flow not to appear in NATIndex")
+	}
+
+	// 1. Pre-NAT LAN side lookup (br0)
+	m1, ok := idx.Lookup(Tuple{
+		Proto:   6,
+		SrcIP:   netip.MustParseAddr("192.168.0.14"),
+		DstIP:   netip.MustParseAddr("8.8.8.8"),
+		SrcPort: 50000,
+		DstPort: 443,
+	})
+	if !ok || m1.PostSrcIP.String() != "203.0.113.10" || m1.PostSrcPort != 61000 {
+		t.Fatalf("LAN forward lookup failed: ok=%v mapping=%+v", ok, m1)
+	}
+
+	// 2. Post-NAT WAN side lookup (ppp0)
+	m2, ok := idx.Lookup(Tuple{
+		Proto:   6,
+		SrcIP:   netip.MustParseAddr("203.0.113.10"),
+		DstIP:   netip.MustParseAddr("8.8.8.8"),
+		SrcPort: 61000,
+		DstPort: 443,
+	})
+	if !ok || m2.PreSrcIP.String() != "192.168.0.14" || m2.PreSrcPort != 50000 {
+		t.Fatalf("WAN forward lookup failed: ok=%v mapping=%+v", ok, m2)
+	}
+
+	// 3. WAN reply lookup (ppp0)
+	m3, ok := idx.Lookup(Tuple{
+		Proto:   6,
+		SrcIP:   netip.MustParseAddr("8.8.8.8"),
+		DstIP:   netip.MustParseAddr("203.0.113.10"),
+		SrcPort: 443,
+		DstPort: 61000,
+	})
+	if !ok || m3.PostDstIP.String() != "192.168.0.14" || m3.PostDstPort != 50000 {
+		t.Fatalf("WAN reply lookup failed: ok=%v mapping=%+v", ok, m3)
+	}
+}
