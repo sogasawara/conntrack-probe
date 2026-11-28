@@ -248,10 +248,14 @@ func parseIPv6(p ParsedPacket, l3 []byte) (ParsedPacket, bool) {
 func parseL4(p *ParsedPacket, l4 []byte) {
 	switch p.Proto {
 	case 6: // TCP
-		if len(l4) >= 14 {
+		if len(l4) >= 4 {
 			p.SrcPort = binary.BigEndian.Uint16(l4[0:2])
 			p.DstPort = binary.BigEndian.Uint16(l4[2:4])
-			p.TCPFlags = l4[13] & 0x3f
+		}
+		// A snapshot cut short can leave the ports but not the flags byte; keep the former.
+		if len(l4) >= 14 {
+			// All eight control bits, including CWR/ECE (IPFIX tcpControlBits is one octet).
+			p.TCPFlags = l4[13]
 		}
 	case 17, 132: // UDP, SCTP
 		if len(l4) >= 4 {

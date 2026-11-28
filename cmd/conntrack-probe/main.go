@@ -4,6 +4,7 @@ import (
 	"context"
 	"flag"
 	"log"
+	"math"
 	"os"
 	"os/signal"
 	"strings"
@@ -35,7 +36,7 @@ func run() int {
 	maxFlowsFlag := flag.Int("max-flows", 131072, "Max active flows held in memory")
 	ringBlockMBFlag := flag.Int("ring-block-mb", 1, "TPACKET_V3 ring block size in MiB per interface")
 	ringBlocksFlag := flag.Int("ring-blocks", 8, "Number of TPACKET_V3 ring blocks per interface")
-	domainIDFlag := flag.Uint("domain-id", 1, "IPFIX observation domain ID")
+	domainIDFlag := flag.Uint("domain-id", 1, "IPFIX observation domain ID (0 is mapped to 1)")
 	promiscFlag := flag.Bool("promisc", true, "Put captured interfaces in promiscuous mode (a bridge needs it to see traffic forwarded between its ports)")
 	flag.Parse()
 
@@ -49,10 +50,22 @@ func run() int {
 	if *flushIntervalFlag <= 0 {
 		log.Fatalf("-flush-interval must be > 0")
 	}
+	if *activeTimeoutFlag <= 0 {
+		log.Fatalf("-active-timeout must be > 0")
+	}
+	if *inactiveTimeoutFlag <= 0 {
+		log.Fatalf("-inactive-timeout must be > 0")
+	}
+	if *domainIDFlag > math.MaxUint32 {
+		log.Fatalf("-domain-id must fit in 32 bits")
+	}
 	switch *conntrackSourceFlag {
 	case "auto", "netlink", "proc":
 	default:
 		log.Fatalf("-conntrack-source must be auto, netlink or proc")
+	}
+	if *conntrackSourceFlag == "proc" && *procFlag == "" {
+		log.Fatalf("-proc must not be empty with -conntrack-source proc")
 	}
 
 	exp, err := ipfix.NewExporter(*targetFlag, uint32(*domainIDFlag))
@@ -190,11 +203,12 @@ loop:
 			flushAndSend(false)
 		case <-statsTicker.C:
 			active, evicted, evictDropped := table.Stats()
-			var rxPkts, rxBytes, nonIP, drops uint64
+			var rxPkts, rxBytes, rxIPBytes, nonIP, drops uint64
 			for _, c := range capturers {
 				c.RefreshKernelDrops()
 				rxPkts += c.Stats.Packets.Load()
 				rxBytes += c.Stats.Bytes.Load()
+				rxIPBytes += c.Stats.IPBytes.Load()
 				nonIP += c.Stats.NonIP.Load()
 				drops += c.Stats.Drops.Load()
 			}
@@ -204,8 +218,8 @@ loop:
 				natKeys = tracker.Len()
 				ctOverflows, ctResyncs = tracker.Stats()
 			}
-			log.Printf("[STATS] rx_pkts=%d rx_bytes=%d non_ip=%d drops=%d active_flows=%d evicted=%d evict_dropped=%d flows_exported=%d nat_keys=%d ct_overflows=%d ct_resyncs=%d",
-				rxPkts, rxBytes, nonIP, drops, active, evicted, evictDropped, exportedTotal.Load(), natKeys, ctOverflows, ctResyncs)
+			log.Printf("[STATS] rx_pkts=%d rx_bytes=%d rx_ip_bytes=%d non_ip=%d drops=%d active_flows=%d evicted=%d evict_dropped=%d flows_exported=%d nat_keys=%d ct_overflows=%d ct_resyncs=%d",
+				rxPkts, rxBytes, rxIPBytes, nonIP, drops, active, evicted, evictDropped, exportedTotal.Load(), natKeys, ctOverflows, ctResyncs)
 		}
 	}
 

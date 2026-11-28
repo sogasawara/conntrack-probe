@@ -175,3 +175,41 @@ func TestParseBytesExcludeLinkLayer(t *testing.T) {
 		t.Fatalf("super-packet: ok=%v bytes=%d, want 70000", ok, big.Bytes)
 	}
 }
+
+func tcpFrame(flags byte, tcpBytes int) []byte {
+	frame := make([]byte, 14+20+tcpBytes)
+	binary.BigEndian.PutUint16(frame[12:14], etherTypeIPv4)
+	ip := frame[14:]
+	ip[0] = 0x45
+	binary.BigEndian.PutUint16(ip[2:4], 40)
+	ip[9] = 6
+	copy(ip[12:16], []byte{10, 0, 0, 1})
+	copy(ip[16:20], []byte{10, 0, 0, 2})
+	tcp := ip[20:]
+	if tcpBytes >= 4 {
+		binary.BigEndian.PutUint16(tcp[0:2], 12345)
+		binary.BigEndian.PutUint16(tcp[2:4], 443)
+	}
+	if tcpBytes >= 14 {
+		tcp[13] = flags
+	}
+	return frame
+}
+
+func TestParseTCPKeepsAllControlBits(t *testing.T) {
+	// CWR+ECE are valid TCP control bits and must reach tcpControlBits unscathed.
+	frame := tcpFrame(0xc2, 20) // CWR+ECE+SYN
+	got, ok := ParseFrame(frame, 0, 14, unix.ARPHRD_ETHER, etherTypeIPv4, uint64(len(frame)), 1, false, time.Now())
+	if !ok || got.TCPFlags != 0xc2 {
+		t.Fatalf("ok=%v flags=%#x, want 0xc2", ok, got.TCPFlags)
+	}
+}
+
+func TestParseTruncatedTCPStillHasPorts(t *testing.T) {
+	// A snapshot can end inside the TCP header; the ports are already there and must be kept.
+	frame := tcpFrame(0, 8)
+	got, ok := ParseFrame(frame, 0, 14, unix.ARPHRD_ETHER, etherTypeIPv4, uint64(len(frame)), 1, false, time.Now())
+	if !ok || got.SrcPort != 12345 || got.DstPort != 443 || got.TCPFlags != 0 {
+		t.Fatalf("ok=%v result=%+v, want ports 12345/443 and no flags", ok, got)
+	}
+}

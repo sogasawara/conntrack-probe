@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"os"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -21,6 +22,9 @@ const (
 	templateResend        = 1 * time.Minute
 	maxBatchIPv4          = 18 // 16 + 4 + 18*67 = 1226 bytes
 	maxBatchIPv6          = 10 // 16 + 4 + 10*115 = 1170 bytes
+	// writeTimeout bounds one whole Send. A collector that stops reading must not stall the
+	// flush loop (and with it the capture ring) indefinitely.
+	writeTimeout = 2 * time.Second
 )
 
 // Exporter encodes flow delta records into IPFIX (v10) UDP packets.
@@ -75,6 +79,10 @@ func (e *Exporter) Send(records []flow.ExportRecord) (int, error) {
 	now := time.Now().UTC()
 	unixSecs := uint32(now.Unix())
 	var firstErr error
+
+	// A blocking UDP write returns only once sndbuf has room, so cap the whole export instead.
+	_ = e.conn.SetWriteDeadline(now.Add(writeTimeout))
+	defer e.conn.SetWriteDeadline(time.Time{})
 
 	if now.Sub(e.lastTemplate) >= templateResend {
 		if err := e.sendTemplateSet(unixSecs); err != nil {
@@ -289,6 +297,10 @@ func (e *Exporter) sendBatches(records []flow.ExportRecord, templateID uint16, u
 		if err := e.write(pkt); err != nil {
 			if firstErr == nil {
 				firstErr = err
+			}
+			// The deadline is per Send, so every remaining write would fail the same way.
+			if errors.Is(err, os.ErrDeadlineExceeded) {
+				break
 			}
 			continue
 		}

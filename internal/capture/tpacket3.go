@@ -19,20 +19,37 @@ const (
 	defaultFrameSize   = 2048
 	defaultRetireTovMs = 100
 
-	// snapLen is how many bytes of each frame the kernel copies into the ring.
-	// It covers Ethernet + stacked VLAN tags + IPv6 with extension headers + L4.
-	snapLen = 256
+	// snapLen is how many bytes of each frame the kernel copies into the ring. It covers
+	// Ethernet + stacked VLAN tags, IPv4 options or a long IPv6 extension-header chain, and L4.
+	snapLen = 512
 
 	pollTimeoutMs     = 100
 	bindCheckInterval = time.Second
 )
+
+// Kernel ABI constants for the TPACKET_V3 ring. The kernel (not the Go mirror) decides these:
+// struct sockaddr_ll follows the padded tpacket3_hdr, and packets start after the block header.
+const (
+	tpacketAlign        = 16
+	tpacket3HdrLen      = 48 // sizeof(struct tpacket3_hdr)
+	tpacket3HdrAlign    = (tpacket3HdrLen + tpacketAlign - 1) &^ (tpacketAlign - 1)
+	tpacketBlockDescLen = 48 // sizeof(struct tpacket_block_desc)
+)
+
+// Compile-time check that x/sys still mirrors struct tpacket3_hdr. A mismatch would make the Go
+// side look for sockaddr_ll at the wrong offset instead of failing loudly.
+var _ = [1]struct{}{}[unsafe.Sizeof(unix.Tpacket3Hdr{})-tpacket3HdrLen]
 
 // RingStats tracks AF_PACKET capture statistics per interface.
 type RingStats struct {
 	Iface   string
 	IfIndex atomic.Uint32
 	Packets atomic.Uint64
+	// Bytes is the wire length of the captured IP packets, including the link-layer header.
+	// IPBytes is the IP-layer length of the same packets: what the flow records count.
+	// Both are scaled by the sampling rate, like the flows themselves.
 	Bytes   atomic.Uint64
+	IPBytes atomic.Uint64
 	NonIP   atomic.Uint64
 	Drops   atomic.Uint64
 }
@@ -188,8 +205,38 @@ func (c *RingCapturer) Run(ctx context.Context, onPacket func(ParsedPacket)) err
 		Events: unix.POLLIN,
 	}}
 
-	hdrAlign := int((unsafe.Sizeof(unix.Tpacket3Hdr{}) + 15) &^ 15)
-	sllSize := int(unsafe.Sizeof(unix.RawSockaddrLinklayer{}))
+	// One sink for every block: sampling and the flow hand-off stay out of the ABI walk.
+	drain := func(p blockPacket) {
+		sampleCounter++
+		if c.sampleN != 1 && sampleCounter%c.sampleN != 1 {
+			return
+		}
+		if len(p.frame) == 0 {
+			return
+		}
+		parsed, ok := ParseFrame(
+			p.frame,
+			int(p.hdr.Mac),
+			int(p.hdr.Net),
+			p.hatype,
+			p.proto,
+			uint64(p.hdr.Len),
+			uint32(c.ifIndex),
+			p.outgoing,
+			frameTime(p.hdr.Sec, p.hdr.Nsec),
+		)
+		if !ok {
+			c.Stats.NonIP.Add(1)
+			return
+		}
+		// Each sampled packet stands in for sampleN packets on the wire.
+		parsed.Packets *= c.sampleN
+		parsed.Bytes *= c.sampleN
+		c.Stats.IPBytes.Add(parsed.Bytes)
+		c.Stats.Packets.Add(c.sampleN)
+		c.Stats.Bytes.Add(uint64(p.hdr.Len) * c.sampleN)
+		onPacket(parsed)
+	}
 
 	for ctx.Err() == nil {
 		blockOff := int(blockIdx) * blockSize
@@ -202,69 +249,69 @@ func (c *RingCapturer) Run(ctx context.Context, onPacket func(ParsedPacket)) err
 			continue
 		}
 
-		numPkts := int(hdr.Num_pkts)
-		pktOff := blockOff + int(hdr.Offset_to_first_pkt)
-
-		for i := 0; i < numPkts; i++ {
-			if pktOff+hdrAlign > blockOff+blockSize {
-				break
-			}
-			pktHdr := (*unix.Tpacket3Hdr)(unsafe.Pointer(&c.ring[pktOff]))
-
-			sampleCounter++
-			if c.sampleN == 1 || (sampleCounter%c.sampleN) == 1 {
-				sllOff := pktOff + hdrAlign
-				var hatype uint16
-				var protoHint uint16
-				var outgoing bool
-				if sllOff+sllSize <= blockOff+blockSize {
-					sll := (*unix.RawSockaddrLinklayer)(unsafe.Pointer(&c.ring[sllOff]))
-					hatype = sll.Hatype
-					protoHint = ntohs(sll.Protocol)
-					outgoing = sll.Pkttype == unix.PACKET_OUTGOING
-				}
-
-				snapEnd := pktOff + int(pktHdr.Mac) + int(pktHdr.Snaplen)
-				if snapEnd > blockOff+blockSize {
-					snapEnd = blockOff + blockSize
-				}
-				if snapEnd > pktOff {
-					frame := c.ring[pktOff:snapEnd]
-					ts := time.Unix(int64(pktHdr.Sec), int64(pktHdr.Nsec)).UTC()
-					parsed, ok := ParseFrame(
-						frame,
-						int(pktHdr.Mac),
-						int(pktHdr.Net),
-						hatype,
-						protoHint,
-						uint64(pktHdr.Len),
-						uint32(c.ifIndex),
-						outgoing,
-						ts,
-					)
-					if ok {
-						// Each sampled packet stands in for sampleN packets on the wire.
-						parsed.Packets *= c.sampleN
-						parsed.Bytes *= c.sampleN
-						c.Stats.Packets.Add(c.sampleN)
-						c.Stats.Bytes.Add(uint64(pktHdr.Len) * c.sampleN)
-						onPacket(parsed)
-					} else {
-						c.Stats.NonIP.Add(1)
-					}
-				}
-			}
-
-			if pktHdr.Next_offset == 0 {
-				break
-			}
-			pktOff += int(pktHdr.Next_offset)
-		}
+		walkUserBlock(c.ring, blockOff, blockSize, hdr, drain)
 
 		atomicStoreUint32(&hdr.Block_status, unix.TP_STATUS_KERNEL)
 		blockIdx = (blockIdx + 1) % blockNr
 	}
 	return nil
+}
+
+// blockPacket is one packet the kernel queued in a TP_STATUS_USER block. hdr and frame point into
+// the ring and are only valid for the duration of the walk callback. Offsets inside frame
+// (tp_mac / tp_net) are relative to frame[0], which is the tpacket3_hdr.
+type blockPacket struct {
+	hdr      *unix.Tpacket3Hdr
+	frame    []byte
+	hatype   uint16
+	proto    uint16 // host byte order
+	outgoing bool
+}
+
+// walkUserBlock calls fn for each packet of one TP_STATUS_USER block. Every offset in the block is
+// kernel-supplied, so each is validated against the block before it is dereferenced; a malformed
+// header ends the walk instead of reading outside the block. It does not touch block_status.
+func walkUserBlock(ring []byte, blockOff, blockSize int, hdr *unix.TpacketHdrV1, fn func(blockPacket)) {
+	blockEnd := min(blockOff+blockSize, len(ring))
+	if blockEnd <= blockOff {
+		return
+	}
+	sllSize := int(unsafe.Sizeof(unix.RawSockaddrLinklayer{}))
+	pktOff := blockOff + int(hdr.Offset_to_first_pkt)
+
+	for i := int(hdr.Num_pkts); i > 0; i-- {
+		// The first packet follows the block descriptor; tp_next_offset keeps later ones inside.
+		if pktOff < blockOff+tpacketBlockDescLen || pktOff+tpacket3HdrAlign > blockEnd {
+			return
+		}
+		pktHdr := (*unix.Tpacket3Hdr)(unsafe.Pointer(&ring[pktOff]))
+
+		p := blockPacket{hdr: pktHdr}
+		if sllOff := pktOff + tpacket3HdrAlign; sllOff+sllSize <= blockEnd {
+			sll := (*unix.RawSockaddrLinklayer)(unsafe.Pointer(&ring[sllOff]))
+			p.hatype = sll.Hatype
+			p.proto = ntohs(sll.Protocol)
+			p.outgoing = sll.Pkttype == unix.PACKET_OUTGOING
+		}
+		if snapEnd := pktOff + int(pktHdr.Mac) + int(pktHdr.Snaplen); snapEnd > pktOff {
+			p.frame = ring[pktOff:min(snapEnd, blockEnd)]
+		}
+		fn(p)
+
+		if pktHdr.Next_offset == 0 {
+			return
+		}
+		pktOff += int(pktHdr.Next_offset)
+	}
+}
+
+// frameTime converts a TPACKET_V3 header timestamp to wall-clock time. Some virtual devices hand
+// up a zero timestamp, which would otherwise look like 1970 and expire every flow immediately.
+func frameTime(sec, nsec uint32) time.Time {
+	if sec == 0 && nsec == 0 {
+		return time.Now().UTC()
+	}
+	return time.Unix(int64(sec), int64(nsec)).UTC()
 }
 
 // wait blocks until the ring may have a block ready, handling link-down notifications on the way.

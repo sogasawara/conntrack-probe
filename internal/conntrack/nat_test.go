@@ -111,3 +111,63 @@ func TestNATIndexICMPUsesTypeCode(t *testing.T) {
 		}
 	}
 }
+
+func TestNATIndexHandlesDNATAndPortOnlyTranslation(t *testing.T) {
+	dir := t.TempDir()
+	proc := filepath.Join(dir, "nf_conntrack")
+	// 1: DNAT 198.51.100.10:80 -> 10.9.9.9:8080. 2: source port rewritten, IPs untouched.
+	content := `ipv4     2 tcp      6 431999 ESTABLISHED src=5.5.5.5 dst=198.51.100.10 sport=40000 dport=80 packets=3 bytes=200 src=10.9.9.9 dst=5.5.5.5 sport=8080 dport=40000 packets=2 bytes=100 [ASSURED] mark=0 use=1
+ipv4     2 udp     17 29 src=10.0.0.5 dst=8.8.8.8 sport=33333 dport=53 packets=1 bytes=60 src=8.8.8.8 dst=10.0.0.5 sport=53 dport=44444 packets=1 bytes=80 mark=0 use=1
+`
+	if err := os.WriteFile(proc, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	idx, err := LoadNATIndex(proc)
+	if err != nil {
+		t.Fatalf("LoadNATIndex: %v", err)
+	}
+
+	lookup := func(proto uint8, src string, sport uint16, dst string, dport uint16) NATMapping {
+		t.Helper()
+		m, ok := idx.Lookup(Tuple{
+			Proto:   proto,
+			SrcIP:   netip.MustParseAddr(src),
+			DstIP:   netip.MustParseAddr(dst),
+			SrcPort: sport,
+			DstPort: dport,
+		})
+		if !ok {
+			t.Fatalf("no NAT mapping for %s:%d -> %s:%d", src, sport, dst, dport)
+		}
+		return m
+	}
+
+	// VIP side (pre-NAT) and backend side (post-NAT) of the forward direction.
+	m := lookup(6, "5.5.5.5", 40000, "198.51.100.10", 80)
+	if m.PreSrcIP.String() != "5.5.5.5" || m.PostDstIP.String() != "10.9.9.9" || m.PostDstPort != 8080 {
+		t.Errorf("DNAT VIP-side lookup: %+v", m)
+	}
+	m = lookup(6, "5.5.5.5", 40000, "10.9.9.9", 8080)
+	if m.PreDstIP.String() != "198.51.100.10" || m.PreDstPort != 80 || m.PostDstIP.String() != "10.9.9.9" {
+		t.Errorf("DNAT backend-side lookup: %+v", m)
+	}
+	// The reply captured at the backend is pre-NAT; at the client it is post-NAT.
+	m = lookup(6, "10.9.9.9", 8080, "5.5.5.5", 40000)
+	if m.PostSrcIP.String() != "198.51.100.10" || m.PostSrcPort != 80 {
+		t.Errorf("DNAT backend reply lookup: %+v", m)
+	}
+	m = lookup(6, "198.51.100.10", 80, "5.5.5.5", 40000)
+	if m.PostDstIP.String() != "5.5.5.5" || m.PostDstPort != 40000 {
+		t.Errorf("DNAT client reply lookup: %+v", m)
+	}
+
+	// A translation that only rewrites the source port is still a translation.
+	m = lookup(17, "10.0.0.5", 33333, "8.8.8.8", 53)
+	if m.PostSrcPort != 44444 || m.PostSrcIP.String() != "10.0.0.5" {
+		t.Errorf("port-only pre-NAT lookup: %+v", m)
+	}
+	m = lookup(17, "10.0.0.5", 44444, "8.8.8.8", 53)
+	if m.PreSrcPort != 33333 || m.PreSrcIP.String() != "10.0.0.5" {
+		t.Errorf("port-only post-NAT lookup: %+v", m)
+	}
+}

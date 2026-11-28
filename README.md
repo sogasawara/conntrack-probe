@@ -9,7 +9,7 @@ Designed for hosts running bridges, VMs, LXC/Docker containers, VLANs, and PPPoE
 - **Zero-CGO `TPACKET_V3` ring capture**: Captures Ethernet (including 802.1Q/QinQ VLAN tags), bridge interfaces, and L3 PPP/TUN interfaces (`ppp0`, `wg0`) without `libpcap`, `clang`, or kernel BTF.
 - **IPv4 + IPv6 + L4 inspection**: Walks IPv6 extension headers, captures TCP control flags, IP ToS/DSCP, and `ingress_ifindex` / `egress_ifindex`.
 - **Conntrack NAT enrichment**: Correlates both pre-NAT and post-NAT wire tuples against the kernel conntrack table so flows captured on either side of SNAT/DNAT carry `postNATSourceIP*`, `postNATDestinationIP*`, `postNAPTSourceTransportPort`, and `postNAPTDestinationTransportPort`.
-- **Live conntrack index over netlink**: Subscribes to conntrack NEW/DESTROY events (`CAP_NET_ADMIN`), so the cost follows the connection rate rather than the table size, and a connection's NAT tuple stays available until its last flow record is exported. Falls back to re-reading `/proc/net/nf_conntrack` on every flush when netlink is not permitted.
+- **Live conntrack index over netlink**: Subscribes to conntrack NEW/DESTROY events (`CAP_NET_ADMIN`), so the cost follows the connection rate rather than the table size, and a connection's NAT tuple stays available until its last flow record is exported. Falls back to reading `/proc/net/nf_conntrack` on flushes that have records to enrich when netlink is not permitted.
 - **Unsampled by default**: Exact packet and byte delta accounting (`-sample 1`), with optional `-sample N` support (packet and byte counts are both scaled by `N`). Byte counts are IP-layer octets (IP header + payload), so a flow counts the same on Ethernet and on PPP/TUN interfaces.
 - **Survives interface churn**: Capture resumes by itself after a link flap, and re-attaches by name when an interface is deleted and recreated (PPPoE reconnects, container veths).
 
@@ -27,8 +27,8 @@ sudo ./bin/conntrack-probe -ifaces br0,ppp0 -target 127.0.0.1:9995
 | --- | --- | --- |
 | `-ifaces` | `""` | Comma-separated interfaces to capture (required, e.g. `br0,ppp0`) |
 | `-target` | `127.0.0.1:9995` | IPFIX UDP collector (`host:port`) |
-| `-conntrack-source` | `auto` | Where NAT tuples come from: `netlink` (live conntrack events, needs `CAP_NET_ADMIN`), `proc` (re-read `-proc` on every flush) or `auto` (netlink, falling back to proc) |
-| `-proc` | `/proc/net/nf_conntrack` | Path to Netfilter conntrack table for `-conntrack-source proc` |
+| `-conntrack-source` | `auto` | Where NAT tuples come from: `netlink` (live conntrack events, needs `CAP_NET_ADMIN`), `proc` (read `-proc` on flushes that have records to enrich) or `auto` (netlink, falling back to proc) |
+| `-proc` | `/proc/net/nf_conntrack` | Path to Netfilter conntrack table for `-conntrack-source proc` (must not be empty in that mode) |
 | `-no-conntrack` | `false` | Disable conntrack NAT enrichment |
 | `-active-timeout` | `15s` | Active flow delta export interval |
 | `-inactive-timeout` | `15s` | Idle flow expiration timeout |
@@ -38,7 +38,7 @@ sudo ./bin/conntrack-probe -ifaces br0,ppp0 -target 127.0.0.1:9995
 | `-promisc` | `true` | Put captured interfaces in promiscuous mode. A bridge only passes traffic forwarded between its ports up to the bridge device when it is promiscuous |
 | `-ring-block-mb` | `1` | `TPACKET_V3` ring block size in MiB per interface |
 | `-ring-blocks` | `8` | Number of `TPACKET_V3` ring blocks per interface |
-| `-domain-id` | `1` | IPFIX observation domain ID |
+| `-domain-id` | `1` | IPFIX observation domain ID (0 is mapped to 1) |
 
 ## Packages (`.deb` / `.rpm`)
 

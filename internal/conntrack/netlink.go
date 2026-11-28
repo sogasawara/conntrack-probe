@@ -163,6 +163,9 @@ func (t *Tracker) Close() error {
 
 // Lookup finds NAT translation details for a captured flow 5-tuple.
 func (t *Tracker) Lookup(k Tuple) (NATMapping, bool) {
+	if t == nil {
+		return NATMapping{}, false
+	}
 	t.mu.RLock()
 	e, ok := t.entries[k]
 	t.mu.RUnlock()
@@ -233,7 +236,7 @@ func (t *Tracker) Run(ctx context.Context) error {
 func (t *Tracker) applyEvents(b []byte, now time.Time) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	_, _ = walkMessages(b, func(msgType uint8, c *conn, id uint32) {
+	_, _, _ = walkMessages(b, func(msgType uint8, c *conn, id uint32) {
 		keys, vals, ok := c.mappings()
 		if !ok {
 			return
@@ -306,7 +309,21 @@ func (t *Tracker) replace(fresh map[Tuple]tracked) {
 }
 
 // dumpNAT requests the whole conntrack table and returns the mappings of its NAT-translated entries.
+// A dump that raced with table changes is flagged as interrupted by the kernel; it is retried once,
+// and a second interrupted dump is accepted since queued events patch the difference anyway.
 func dumpNAT(fd int) (map[Tuple]tracked, error) {
+	for attempt := 0; ; attempt++ {
+		out, intr, err := dumpNATOnce(fd)
+		if err != nil {
+			return nil, err
+		}
+		if !intr || attempt > 0 {
+			return out, nil
+		}
+	}
+}
+
+func dumpNATOnce(fd int) (map[Tuple]tracked, bool, error) {
 	req := make([]byte, unix.SizeofNlMsghdr+nfgenmsgLen)
 	binary.NativeEndian.PutUint32(req[0:4], uint32(len(req)))
 	binary.NativeEndian.PutUint16(req[4:6], unix.NFNL_SUBSYS_CTNETLINK<<8|ipctnlMsgCtGet)
@@ -322,7 +339,7 @@ func dumpNAT(fd int) (map[Tuple]tracked, error) {
 		}
 	}
 	if err := unix.Sendto(fd, req, 0, &unix.SockaddrNetlink{Family: unix.AF_NETLINK}); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 
 	out := make(map[Tuple]tracked)
@@ -332,9 +349,9 @@ func dumpNAT(fd int) (map[Tuple]tracked, error) {
 			continue
 		}
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
-		done, err := walkMessages(buf[:n], func(msgType uint8, c *conn, id uint32) {
+		done, intr, err := walkMessages(buf[:n], func(msgType uint8, c *conn, id uint32) {
 			if msgType != ipctnlMsgCtNew {
 				return
 			}
@@ -345,20 +362,22 @@ func dumpNAT(fd int) (map[Tuple]tracked, error) {
 			}
 		})
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		if done {
-			return out, nil
+			return out, intr, nil
 		}
 	}
 }
 
 // walkMessages calls fn for every conntrack entry in a netlink datagram. done reports that the
-// end of a dump (or the acknowledgement of a request) was reached; err is a kernel-reported error.
-func walkMessages(b []byte, fn func(msgType uint8, c *conn, id uint32)) (done bool, err error) {
+// end of a dump (or the acknowledgement of a request) was reached; intr reports that the kernel
+// flagged the dump as interrupted by concurrent table changes; err is a kernel-reported error.
+func walkMessages(b []byte, fn func(msgType uint8, c *conn, id uint32)) (done, intr bool, err error) {
 	for len(b) >= unix.SizeofNlMsghdr {
 		msgLen := int(binary.NativeEndian.Uint32(b[0:4]))
 		msgType := binary.NativeEndian.Uint16(b[4:6])
+		msgFlags := binary.NativeEndian.Uint16(b[6:8])
 		if msgLen < unix.SizeofNlMsghdr || msgLen > len(b) {
 			break
 		}
@@ -366,14 +385,14 @@ func walkMessages(b []byte, fn func(msgType uint8, c *conn, id uint32)) (done bo
 
 		switch {
 		case msgType == unix.NLMSG_DONE:
-			return true, nil
+			return true, msgFlags&unix.NLM_F_DUMP_INTR != 0, nil
 		case msgType == unix.NLMSG_ERROR:
 			if len(body) >= 4 {
 				if errno := int32(binary.NativeEndian.Uint32(body[0:4])); errno != 0 {
-					return true, unix.Errno(-errno)
+					return true, false, unix.Errno(-errno)
 				}
 			}
-			return true, nil
+			return true, false, nil
 		case msgType>>8 == unix.NFNL_SUBSYS_CTNETLINK && len(body) >= nfgenmsgLen:
 			var c conn
 			var id uint32
@@ -388,7 +407,7 @@ func walkMessages(b []byte, fn func(msgType uint8, c *conn, id uint32)) (done bo
 		}
 		b = b[next:]
 	}
-	return false, nil
+	return false, false, nil
 }
 
 // walkAttrs calls fn with the type and payload of each netlink attribute in b.

@@ -166,7 +166,7 @@ func TestTrackerResyncKeepsRetiredDropsStale(t *testing.T) {
 
 	// The dump holds only id 3.
 	fresh := make(map[Tuple]tracked)
-	_, _ = walkMessages(ctMsg(ipctnlMsgCtNew, 3,
+	_, _, _ = walkMessages(ctMsg(ipctnlMsgCtNew, 3,
 		portTuple(ctaTupleOrig, 6, "192.168.0.16", 50002, "8.8.8.8", 443),
 		portTuple(ctaTupleReply, 6, "8.8.8.8", 443, "203.0.113.10", 61002)), func(_ uint8, c *conn, id uint32) {
 		keys, vals, _ := c.mappings()
@@ -194,8 +194,17 @@ func TestWalkMessagesDumpTermination(t *testing.T) {
 	done := make([]byte, unix.SizeofNlMsghdr+4)
 	binary.NativeEndian.PutUint32(done[0:4], uint32(len(done)))
 	binary.NativeEndian.PutUint16(done[4:6], unix.NLMSG_DONE)
-	if fin, err := walkMessages(append(snat(ipctnlMsgCtNew, 1, 61000), done...), fn); !fin || err != nil || count != 1 {
+	if fin, intr, err := walkMessages(append(snat(ipctnlMsgCtNew, 1, 61000), done...), fn); !fin || intr || err != nil || count != 1 {
 		t.Fatalf("dump tail: done=%v err=%v entries=%d", fin, err, count)
+	}
+
+	// A dump the kernel marked interrupted must be reported as such, not silently accepted.
+	interrupted := make([]byte, unix.SizeofNlMsghdr+4)
+	binary.NativeEndian.PutUint32(interrupted[0:4], uint32(len(interrupted)))
+	binary.NativeEndian.PutUint16(interrupted[4:6], unix.NLMSG_DONE)
+	binary.NativeEndian.PutUint16(interrupted[6:8], unix.NLM_F_DUMP_INTR)
+	if fin, intr, err := walkMessages(interrupted, fn); !fin || !intr || err != nil {
+		t.Fatalf("interrupted dump: done=%v intr=%v err=%v", fin, intr, err)
 	}
 
 	nack := make([]byte, unix.SizeofNlMsghdr+4+unix.SizeofNlMsghdr)
@@ -203,13 +212,13 @@ func TestWalkMessagesDumpTermination(t *testing.T) {
 	binary.NativeEndian.PutUint16(nack[4:6], unix.NLMSG_ERROR)
 	eperm := int32(-int32(unix.EPERM))
 	binary.NativeEndian.PutUint32(nack[16:20], uint32(eperm))
-	if _, err := walkMessages(nack, fn); err != unix.EPERM {
+	if _, _, err := walkMessages(nack, fn); err != unix.EPERM {
 		t.Fatalf("expected EPERM from NLMSG_ERROR, got %v", err)
 	}
 
 	// Truncated input must not panic or loop.
 	whole := snat(ipctnlMsgCtNew, 1, 61000)
 	for n := 0; n < len(whole); n++ {
-		_, _ = walkMessages(whole[:n], fn)
+		_, _, _ = walkMessages(whole[:n], fn)
 	}
 }
