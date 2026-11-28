@@ -194,32 +194,49 @@ func (e *Exporter) sendBatches(records []flow.ExportRecord, templateID uint16, u
 		binary.Write(buf, binary.BigEndian, uint16(0)) // set len
 
 		for _, r := range batch {
+			postSrc := r.PostNATSrcIP
+			if !postSrc.IsValid() {
+				postSrc = r.SrcIP
+			}
+			postDst := r.PostNATDstIP
+			if !postDst.IsValid() {
+				postDst = r.DstIP
+			}
+			postSrcPort := r.PostNATSrcPort
+			if postSrcPort == 0 && !r.PostNATSrcIP.IsValid() {
+				postSrcPort = r.SrcPort
+			}
+			postDstPort := r.PostNATDstPort
+			if postDstPort == 0 && !r.PostNATDstIP.IsValid() {
+				postDstPort = r.DstPort
+			}
+
 			if isIPv4 {
 				s4 := addr4OrZero(r.SrcIP)
 				d4 := addr4OrZero(r.DstIP)
-				ps4 := addr4OrZero(r.PostNATSrcIP)
-				pd4 := addr4OrZero(r.PostNATDstIP)
+				ps4 := addr4OrZero(postSrc)
+				pd4 := addr4OrZero(postDst)
 				buf.Write(s4[:])
 				buf.Write(d4[:])
 				binary.Write(buf, binary.BigEndian, r.SrcPort)
 				binary.Write(buf, binary.BigEndian, r.DstPort)
 				buf.Write(ps4[:])
 				buf.Write(pd4[:])
-				binary.Write(buf, binary.BigEndian, r.PostNATSrcPort)
-				binary.Write(buf, binary.BigEndian, r.PostNATDstPort)
+				binary.Write(buf, binary.BigEndian, postSrcPort)
+				binary.Write(buf, binary.BigEndian, postDstPort)
 			} else {
 				s6 := addr16OrZero(r.SrcIP)
 				d6 := addr16OrZero(r.DstIP)
-				ps6 := addr16OrZero(r.PostNATSrcIP)
-				pd6 := addr16OrZero(r.PostNATDstIP)
+				ps6 := addr16OrZero(postSrc)
+				pd6 := addr16OrZero(postDst)
 				buf.Write(s6[:])
 				buf.Write(d6[:])
 				binary.Write(buf, binary.BigEndian, r.SrcPort)
 				binary.Write(buf, binary.BigEndian, r.DstPort)
 				buf.Write(ps6[:])
 				buf.Write(pd6[:])
-				binary.Write(buf, binary.BigEndian, r.PostNATSrcPort)
-				binary.Write(buf, binary.BigEndian, r.PostNATDstPort)
+				binary.Write(buf, binary.BigEndian, postSrcPort)
+				binary.Write(buf, binary.BigEndian, postDstPort)
 			}
 
 			buf.WriteByte(r.Proto)

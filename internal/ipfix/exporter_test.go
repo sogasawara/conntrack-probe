@@ -95,4 +95,29 @@ func TestExporterEmitsTemplatesAndIPv4DataWithNATAndIfIndex(t *testing.T) {
 	if bytesCnt := binary.BigEndian.Uint64(rec[43:51]); bytesCnt != 4500 {
 		t.Errorf("expected deltaBytes=4500, got %d", bytesCnt)
 	}
+
+	// Non-NAT flow mirrors pre-NAT IP/port into postNAT fields
+	nonNAT := flow.ExportRecord{
+		IPVersion:    4,
+		Proto:        17,
+		SrcIP:        netip.MustParseAddr("192.168.1.50"),
+		DstIP:        netip.MustParseAddr("8.8.8.8"),
+		SrcPort:      40000,
+		DstPort:      53,
+		DeltaPackets: 1,
+		DeltaBytes:   60,
+		FlowStart:    now,
+		FlowEnd:      now,
+	}
+	if err := exp.Send([]flow.ExportRecord{nonNAT}); err != nil {
+		t.Fatal(err)
+	}
+	n, _, err = pc.ReadFrom(buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec2 := buf[20:n]
+	if !bytes.Equal(rec2[12:16], []byte{192, 168, 1, 50}) || binary.BigEndian.Uint16(rec2[20:22]) != 40000 {
+		t.Errorf("expected non-NAT flow to mirror src into postNAT fields, got %v:%d", rec2[12:16], binary.BigEndian.Uint16(rec2[20:22]))
+	}
 }
